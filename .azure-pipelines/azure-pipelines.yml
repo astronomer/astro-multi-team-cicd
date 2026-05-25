@@ -1,0 +1,172 @@
+# azure-pipelines.yml
+#
+# Azure Pipelines port of .github/workflows/astro-deploy.yml.
+# Same two-stage structure, same bash logic — designed to be read side-by-side.
+# See .azure-pipelines/README.md for variable group setup and registration steps.
+#
+# Adding a new deployment requires no edits here — only a new folder under
+# deployments/ and a key in the ASTRO_DEPLOYMENT_IDS variable group entry.
+
+trigger:
+  branches:
+    include:
+      - dev
+      - uat
+      - main
+
+pr: none
+schedules: []
+
+# astro-deploy-vars variable group must contain:
+#   ASTRO_API_TOKEN      (secret)     — Astro Workspace API token
+#   ASTRO_DEPLOYMENT_IDS (not secret) — JSON deployment ID map
+variables:
+  - group: astro-deploy-vars
+
+stages:
+  - stage: DetectChanges
+    displayName: Detect changed deployments
+    jobs:
+      - job: DetectChanges
+        displayName: Compute matrix
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          # fetch-depth: 2 gives us HEAD and HEAD~1 for the diff.
+          - checkout: self
+            fetchDepth: 2
+            clean: false
+
+          - bash: |
+              set -euo pipefail
+
+              if prev_sha=$(git rev-parse HEAD~1 2>/dev/null); then
+                changed_files=$(git diff --name-only "$prev_sha" HEAD)
+                deployments=$(printf '%s\n' "$changed_files" \
+                  | awk -F/ '$1 == "deployments" && NF >= 2 { print $2 }' \
+                  | sort -u)
+              else
+                echo "No previous commit — treating all deployment folders as changed."
+                deployments=$(find deployments -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -u)
+              fi
+
+              if [ -z "$deployments" ]; then
+                deployments_json="[]"
+                matrix_json="{}"
+              else
+                deployments_json=$(printf '%s\n' "$deployments" \
+                  | jq -Rsc 'split("\n") | map(select(length > 0))')
+                # ADO matrix requires a JSON object: {key: {var: val}, ...}
+                # Each top-level key becomes a parallel job; nested props become
+                # job-scope variables.
+                matrix_json=$(printf '%s\n' "$deployments" \
+                  | jq -Rsc '
+                      split("\n")
+                      | map(select(length > 0))
+                      | map({(.): {DEPLOYMENT_NAME: .}})
+                      | add // {}
+                    ')
+              fi
+
+              echo "Changed deployments: $deployments_json"
+              echo "##vso[task.setvariable variable=deployments;isOutput=true]$deployments_json"
+              echo "##vso[task.setvariable variable=matrix;isOutput=true]$matrix_json"
+            name: compute
+            displayName: Compute changed deployments
+
+  - stage: Deploy
+    displayName: Deploy to Astro
+    dependsOn: DetectChanges
+    condition: and(succeeded(), ne(stageDependencies.DetectChanges.DetectChanges.outputs['compute.deployments'], '[]'))
+    jobs:
+      - job: Deploy
+        displayName: Astro deploy
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          # $[ ... ] is the ADO runtime expression; the JSON object from
+          # DetectChanges is parsed at runtime into parallel matrix entries.
+          matrix: $[ stageDependencies.DetectChanges.DetectChanges.outputs['compute.matrix'] ]
+          maxParallel: 10
+        variables:
+          BRANCH: $(Build.SourceBranchName)
+        steps:
+          - checkout: self
+            fetchDepth: 2
+            clean: false
+
+          # Secret variables are NOT auto-mapped to env; pass explicitly.
+          - bash: |
+              if [ -z "$ASTRO_API_TOKEN" ]; then
+                echo "##vso[task.logissue type=error]ASTRO_API_TOKEN is empty or unset."
+                exit 1
+              fi
+            displayName: Verify ASTRO_API_TOKEN is set
+            env:
+              ASTRO_API_TOKEN: $(ASTRO_API_TOKEN)
+
+          - bash: |
+              curl -sSL install.astronomer.io | sudo bash -s
+              astro version
+            displayName: Install Astro CLI
+
+          - bash: |
+              set -euo pipefail
+
+              # --arg passes values safely into jq without shell interpolation.
+              deployment_id=$(printf '%s' "$ASTRO_DEPLOYMENT_IDS" \
+                | jq -r --arg d "$DEPLOYMENT_NAME" --arg b "$BRANCH" '.[$d][$b] // empty')
+
+              if [ -z "$deployment_id" ]; then
+                echo "##vso[task.logissue type=error]No ID found for '$DEPLOYMENT_NAME' / '$BRANCH'. Check ASTRO_DEPLOYMENT_IDS in the variable group."
+                exit 1
+              fi
+
+              echo "Resolved ID for $DEPLOYMENT_NAME / $BRANCH (value not logged)"
+              echo "##vso[task.setvariable variable=DEPLOYMENT_ID;issecret=true]$deployment_id"
+            displayName: Resolve deployment ID
+            env:
+              ASTRO_DEPLOYMENT_IDS: $(ASTRO_DEPLOYMENT_IDS)
+              DEPLOYMENT_NAME: $(DEPLOYMENT_NAME)
+              BRANCH: $(BRANCH)
+
+          - bash: |
+              set -euo pipefail
+
+              dep_path="deployments/$DEPLOYMENT_NAME"
+
+              if prev_sha=$(git rev-parse HEAD~1 2>/dev/null); then
+                files=$(git diff --name-only "$prev_sha" -- "$dep_path/")
+
+                if [ -z "$files" ]; then
+                  echo "No files changed under $dep_path/ — skipping."
+                  exit 0
+                fi
+
+                dags_only=1
+                while IFS= read -r f; do
+                  case "$f" in
+                    "$dep_path/dags/"*) ;;
+                    *) dags_only=0; break ;;
+                  esac
+                done <<< "$files"
+              else
+                echo "No previous commit — defaulting to full image deploy"
+                dags_only=0
+              fi
+
+              cd "$dep_path"
+
+              if [ "$dags_only" = "1" ]; then
+                echo "DAGs-only deploy — $DEPLOYMENT_NAME ($BRANCH)"
+                astro deploy --dags "$DEPLOYMENT_ID"
+              else
+                echo "Full image deploy — $DEPLOYMENT_NAME ($BRANCH)"
+                astro deploy "$DEPLOYMENT_ID"
+              fi
+            displayName: Determine deploy type and deploy
+            env:
+              ASTRO_API_TOKEN: $(ASTRO_API_TOKEN)
+              DEPLOYMENT_NAME: $(DEPLOYMENT_NAME)
+              DEPLOYMENT_ID: $(DEPLOYMENT_ID)
+              BRANCH: $(BRANCH)

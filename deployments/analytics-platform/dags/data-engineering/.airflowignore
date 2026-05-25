@@ -1,0 +1,3 @@
+# Airflow 3 glob syntax (gitignore-style). Files listed here are skipped by
+# the DAG processor — use this to hide WIP DAGs without removing source code.
+cost_report.py

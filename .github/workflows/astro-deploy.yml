@@ -1,0 +1,150 @@
+# astro-deploy.yml
+#
+# Deployment-agnostic CI/CD for every Astro project under deployments/.
+# Adding a new deployment requires no edits here — only a new folder under
+# deployments/ and a key in the ASTRO_DEPLOYMENT_IDS repository variable.
+#
+# Two jobs:
+#   detect-changes  diffs HEAD vs HEAD~1, extracts folder names under
+#                   deployments/ that changed, emits a JSON array.
+#   deploy          matrix job — one parallel entry per changed deployment.
+#                   Each entry resolves its ID from ASTRO_DEPLOYMENT_IDS,
+#                   diffs its folder for dags-only vs full-image, then deploys.
+#
+# Adapted from the Astronomer private-network CI/CD template:
+#   https://www.astronomer.io/docs/astro/ci-cd-templates/github-actions-private-network
+
+name: Astro Deploy
+
+on:
+  push:
+    branches:
+      - dev
+      - uat
+      - main
+
+# ASTRO_API_TOKEN is picked up automatically by the Astro CLI from the env.
+env:
+  ASTRO_API_TOKEN: ${{ secrets.ASTRO_API_TOKEN }}
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      deployments: ${{ steps.compute.outputs.deployments }}
+    steps:
+      # fetch-depth: 2 gives us HEAD and HEAD~1 for the diff.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          clean: false
+
+      - name: Compute changed deployments
+        id: compute
+        run: |
+          set -euo pipefail
+
+          if prev_sha=$(git rev-parse HEAD~1 2>/dev/null); then
+            changed_files=$(git diff --name-only "$prev_sha" HEAD)
+            deployments=$(printf '%s\n' "$changed_files" \
+              | awk -F/ '$1 == "deployments" && NF >= 2 { print $2 }' \
+              | sort -u)
+          else
+            # First commit on the branch — treat all deployment folders as changed.
+            deployments=$(find deployments -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -u)
+          fi
+
+          if [ -z "$deployments" ]; then
+            json="[]"
+          else
+            json=$(printf '%s\n' "$deployments" \
+              | jq -Rsc 'split("\n") | map(select(length > 0))')
+          fi
+
+          echo "Changed deployments: $json"
+          echo "deployments=$json" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.deployments != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      # fromJson is required: job outputs are strings; parse to a matrix dimension.
+      matrix:
+        deployment: ${{ fromJson(needs.detect-changes.outputs.deployments) }}
+    env:
+      # Deployment IDs are non-sensitive; they live in vars, not secrets.
+      ASTRO_DEPLOYMENT_IDS: ${{ vars.ASTRO_DEPLOYMENT_IDS }}
+      DEPLOYMENT_NAME: ${{ matrix.deployment }}
+      BRANCH: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          clean: false
+
+      - name: Verify ASTRO_API_TOKEN is set
+        run: |
+          if [ -z "$ASTRO_API_TOKEN" ]; then
+            echo "::error::ASTRO_API_TOKEN is empty or unset."
+            exit 1
+          fi
+
+      - name: Install Astro CLI
+        run: |
+          curl -sSL install.astronomer.io | sudo bash -s
+          astro version
+
+      - name: Resolve deployment ID
+        run: |
+          set -euo pipefail
+
+          # --arg passes values safely into jq without shell interpolation.
+          deployment_id=$(printf '%s' "$ASTRO_DEPLOYMENT_IDS" \
+            | jq -r --arg d "$DEPLOYMENT_NAME" --arg b "$BRANCH" '.[$d][$b] // empty')
+
+          if [ -z "$deployment_id" ]; then
+            echo "::error::No ID found for '$DEPLOYMENT_NAME' / '$BRANCH'. Check ASTRO_DEPLOYMENT_IDS."
+            exit 1
+          fi
+
+          echo "Resolved ID for $DEPLOYMENT_NAME / $BRANCH (value not logged)"
+          echo "DEPLOYMENT_ID=$deployment_id" >> "$GITHUB_ENV"
+
+      - name: Determine deploy type and deploy
+        run: |
+          set -euo pipefail
+
+          dep_path="deployments/$DEPLOYMENT_NAME"
+
+          if prev_sha=$(git rev-parse HEAD~1 2>/dev/null); then
+            files=$(git diff --name-only "$prev_sha" -- "$dep_path/")
+
+            if [ -z "$files" ]; then
+              echo "No files changed under $dep_path/ — skipping."
+              exit 0
+            fi
+
+            dags_only=1
+            while IFS= read -r f; do
+              case "$f" in
+                "$dep_path/dags/"*) ;;
+                *) dags_only=0; break ;;
+              esac
+            done <<< "$files"
+          else
+            echo "No previous commit — defaulting to full image deploy"
+            dags_only=0
+          fi
+
+          # astro deploy reads Dockerfile/requirements.txt from cwd.
+          cd "$dep_path"
+
+          if [ "$dags_only" = "1" ]; then
+            echo "DAGs-only deploy — $DEPLOYMENT_NAME ($BRANCH)"
+            astro deploy --dags "$DEPLOYMENT_ID"
+          else
+            echo "Full image deploy — $DEPLOYMENT_NAME ($BRANCH)"
+            astro deploy "$DEPLOYMENT_ID"
+          fi
